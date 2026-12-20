@@ -6,7 +6,9 @@ import re
 import secrets
 import unicodedata
 import wave
-from contextlib import aclosing
+from collections.abc import Iterator
+from contextlib import aclosing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from io import BytesIO
 from time import perf_counter
@@ -21,8 +23,15 @@ from pydantic import Field, FiniteFloat, TypeAdapter, ValidationError
 from .config import Locale, Store, settings
 from .repository import FAQ_CACHE_LIMIT, Repository
 from .schemas import (
-    BulkCODJob, CheckOrderIntent, EscalateToHumanIntent, FAQIntent,
-    InitiateReturnIntent, Intent, IntentAdapter, PendingAction, ReturnParameters,
+    BulkCODJob,
+    CheckOrderIntent,
+    EscalateToHumanIntent,
+    FAQIntent,
+    InitiateReturnIntent,
+    Intent,
+    IntentAdapter,
+    PendingAction,
+    ReturnParameters,
     WhatsAppMessage,
 )
 from .shopify_client import Shopify, ShopifyError
@@ -90,6 +99,59 @@ COPY = {
 }
 ORDER_TOKEN = re.compile(r"(?<![\w#-])#?[A-Za-z0-9][A-Za-z0-9-]{0,31}(?![\w-])")
 PRIVATE_INPUT = re.compile(r"[\d@]|https?://", re.IGNORECASE)
+GUARDRAIL_EVENTS: ContextVar[list[dict[str, Any]] | None] = ContextVar("guardrail_events", default=None)
+
+
+@contextmanager
+def capture_guardrails() -> Iterator[list[dict[str, Any]]]:
+    events: list[dict[str, Any]] = []
+    token = GUARDRAIL_EVENTS.set(events)
+    try:
+        yield events
+    finally:
+        GUARDRAIL_EVENTS.reset(token)
+
+
+def record_guardrail(name: str, passed: bool, detail: str = "") -> None:
+    events = GUARDRAIL_EVENTS.get()
+    if events is not None:
+        events.append({"name": name, "passed": passed, "detail": detail})
+
+
+@dataclass
+class TurnSummary:
+    locale: Locale
+    intent_kind: str = "unknown"
+    outcome: str = "ignored"
+
+
+TURN_SUMMARY: ContextVar[TurnSummary | None] = ContextVar("turn_summary", default=None)
+
+
+@contextmanager
+def capture_turn_summary(default_locale: Locale) -> Iterator[TurnSummary]:
+    summary = TurnSummary(locale=default_locale)
+    token = TURN_SUMMARY.set(summary)
+    try:
+        yield summary
+    finally:
+        TURN_SUMMARY.reset(token)
+
+
+def _record_turn(
+    *,
+    locale: Locale | None = None,
+    intent_kind: str | None = None,
+    outcome: str | None = None,
+) -> None:
+    summary = TURN_SUMMARY.get()
+    if summary is not None:
+        if locale is not None:
+            summary.locale = locale
+        if intent_kind is not None:
+            summary.intent_kind = intent_kind
+        if outcome is not None:
+            summary.outcome = outcome
 
 
 @dataclass(frozen=True)
@@ -104,12 +166,25 @@ def confidence(value: Any) -> float | None:
 
 
 def order_evidence(text: str, requested: str) -> bool:
-    candidates = {
-        token.lstrip("#").casefold()
-        for token in ORDER_TOKEN.findall(text)
-        if token.startswith("#") or any(char.isdigit() for char in token)
-    }
-    return candidates == {requested.lstrip("#").casefold()}
+    tokens = ORDER_TOKEN.findall(text)
+    target = requested.lstrip("#").casefold()
+    hash_tokens = {token.lstrip("#").casefold() for token in tokens if token.startswith("#")}
+    if hash_tokens:
+        return hash_tokens == {target}
+    short_target = len(target) < 3
+    candidates: set[str] = set()
+    for token in tokens:
+        if not any(char.isdigit() for char in token):
+            continue
+        normalized = token.casefold()
+        if (
+            short_target
+            or len(normalized) >= 3
+            or any(char.isalpha() for char in normalized)
+            or normalized == target
+        ):
+            candidates.add(normalized)
+    return candidates == {target}
 
 
 def normalize_digits(text: str) -> str:
@@ -333,19 +408,23 @@ class Orchestrator:
                 pass
             else:
                 await wa.send_audio(sender, audio)
+                _record_turn(locale=locale, outcome="replied")
                 return
         response_ready("text")
         await wa.send(sender, "text", {"body": text})
+        _record_turn(locale=locale, outcome="replied")
 
     async def clarify(self, wa: WhatsApp, sender: str, locale: Locale) -> None:
         response_ready("buttons")
         await wa.buttons(sender, COPY[locale][0], [("support", COPY[locale][1])])
+        _record_turn(locale=locale, outcome="clarified")
 
     async def handoff(
         self, wa: WhatsApp, store: Store, message: WhatsAppMessage, locale: Locale, reason: str
     ) -> None:
         await self.repo.handoff(store.store_id, message.id, message.sender, reason)
         await self.reply(wa, message.sender, COPY[locale][2], locale, False)
+        _record_turn(locale=locale, outcome="handoff")
 
     async def put_action(self, store: Store, action: PendingAction) -> str:
         token = secrets.token_urlsafe(24)
@@ -356,30 +435,44 @@ class Orchestrator:
         self, wa: WhatsApp, shop: Shopify, store: Store, message: WhatsAppMessage, button: str
     ) -> None:
         if button == "support":
+            _record_turn(locale=store.locale, intent_kind="escalate_to_human")
             await self.handoff(wa, store, message, store.locale, "customer_requested")
             return
         if not re.fullmatch(r"apply:[A-Za-z0-9_-]{32}", button):
+            _record_turn(locale=store.locale, intent_kind="confirm_button", outcome="ignored")
             return
         token = button.split(":", 1)[1]
         raw = await self.redis.get(f"action:{store.store_id}:{token}")
         action = PendingAction.model_validate_json(raw) if raw else None
         if not action or action.sender != message.sender:
+            _record_turn(locale=store.locale, intent_kind="confirm_button")
+            record_guardrail("action_consent", False, "invalid_or_sender_mismatch")
             await self.clarify(wa, message.sender, store.locale)
             return
+        _record_turn(locale=action.locale, intent_kind=action.kind)
+        record_guardrail("action_consent", True, f"verified:{action.kind}")
         order = await shop.get_order(action.order_id, message.sender)
         if not order:
+            record_guardrail("phone_ownership", False, "order_not_found_or_unowned")
             await self.clarify(wa, message.sender, action.locale)
             return
+        record_guardrail("phone_ownership", True, order["name"])
         if action.kind == "confirm_cod" and "bhashacart-cod-confirmed" in order["tags"]:
+            record_guardrail("cod_eligibility", True, "already_confirmed")
             await self.reply(wa, message.sender, COPY[action.locale][6], action.locale, False)
+            _record_turn(locale=action.locale, intent_kind=action.kind, outcome="confirmed")
             return
         if action.kind == "confirm_cod" and not shop.eligible_cod(order):
+            record_guardrail("cod_eligibility", False, "cod_ineligible")
             await self.handoff(wa, store, message, action.locale, "cod_ineligible")
             return
+        if action.kind == "confirm_cod":
+            record_guardrail("cod_eligibility", True, order["name"])
         state = await self.repo.claim_action(
             store.store_id, token, action.kind, action.order_id, action.line_id
         )
         if state == "review":
+            record_guardrail("action_ledger", False, "needs_reconciliation")
             await self.handoff(wa, store, message, action.locale, "action_needs_reconciliation")
             return
         if state == "claimed":
@@ -391,11 +484,16 @@ class Orchestrator:
                 else:
                     provider_id = await shop.confirm_cod(action.order_id)
             except (httpx.HTTPError, ShopifyError, ValueError):
+                record_guardrail("action_ledger", False, "shopify_mutation_failed")
                 await self.handoff(wa, store, message, action.locale, "action_needs_reconciliation")
                 return
             await self.repo.finish_action(store.store_id, token, provider_id)
+            record_guardrail("action_ledger", True, "claimed_and_completed")
+        else:
+            record_guardrail("action_ledger", True, "idempotent_already_done")
         copy_index = 7 if action.line_id else 6
         await self.reply(wa, message.sender, COPY[action.locale][copy_index], action.locale, False)
+        _record_turn(locale=action.locale, intent_kind=action.kind, outcome="confirmed")
 
     async def live(self, phone_id: str, store: Store, message: WhatsAppMessage) -> None:
         wa, shop = WhatsApp(self.http, phone_id, store), Shopify(self.http, store)
@@ -413,8 +511,9 @@ class Orchestrator:
             try:
                 result = await self.transcribe(*(await wa.download(message.audio.id)), locale)
                 if not isinstance(result.text, str):
-                    raise ValueError("ASR returned an invalid transcript")
+                    raise TypeError("ASR returned an invalid transcript")
             except (httpx.HTTPError, ValueError, LookupError, TypeError, OSError):
+                record_guardrail("asr_confidence", False, "transcription_failed")
                 await self.clarify(wa, sender, locale)
                 return
             locale = result.locale
@@ -422,8 +521,13 @@ class Orchestrator:
             asr_confidence = result.confidence
             if (not text or len(text) > 4096
                     or (asr_confidence is not None and asr_confidence < self.cfg.asr_min_confidence)):
+                record_guardrail("asr_confidence", False, "below_threshold_or_empty")
                 await self.clarify(wa, sender, locale)
                 return
+            record_guardrail(
+                "asr_confidence", True,
+                f"confidence={asr_confidence:.2f}" if asr_confidence is not None else "provider_omitted_confidence",
+            )
         elif message.type == "text" and message.text:
             text = message.text.body.strip()
         else:
@@ -432,30 +536,45 @@ class Orchestrator:
         try:
             intent = await self.classify(text, locale)
         except (ValueError, errors.APIError, httpx.HTTPError):
+            record_guardrail("intent_classified", False, "classification_failed")
             await self.handoff(wa, store, message, locale, "classification_failed")
             return
         locale = intent.locale
+        _record_turn(locale=locale, intent_kind=intent.kind)
         if intent.ambiguous:
+            record_guardrail("intent_classified", False, f"ambiguous:{intent.kind}")
             await self.clarify(wa, sender, locale)
             return
+        record_guardrail("intent_classified", True, f"{intent.kind}:{intent.locale}")
         if isinstance(intent, EscalateToHumanIntent):
             await self.handoff(wa, store, message, locale, "no_safe_tool")
             return
         if isinstance(intent, FAQIntent):
             answer = await self.lookup_faq(store, intent, text)
             if answer is None:
+                record_guardrail("faq_grounding", False, f"topic={intent.topic}")
                 await self.handoff(wa, store, message, locale, "no_grounded_faq")
             else:
+                record_guardrail("faq_grounding", True, f"topic={intent.topic}")
                 await self.reply(wa, sender, answer, locale, voice)
             return
-        if (not order_evidence(text, intent.order_name)
-                or (voice and asr_confidence is None and not isinstance(intent, CheckOrderIntent))):
+        has_order_evidence = order_evidence(text, intent.order_name)
+        missing_voice_conf = voice and asr_confidence is None and not isinstance(intent, CheckOrderIntent)
+        if not has_order_evidence or missing_voice_conf:
+            record_guardrail(
+                "order_evidence", False,
+                "missing_or_conflicting_order_token" if not has_order_evidence
+                else "voice_mutation_without_asr_confidence",
+            )
             await self.clarify(wa, sender, locale)
             return
+        record_guardrail("order_evidence", True, intent.order_name)
         order = await shop.find_order(intent.order_name, sender)
         if not order:
+            record_guardrail("phone_ownership", False, "order_not_found_or_unowned")
             await self.clarify(wa, sender, locale)
             return
+        record_guardrail("phone_ownership", True, order["name"])
         if isinstance(intent, CheckOrderIntent):
             status = COPY[locale][8].format(order=order["name"], status=order["displayFulfillmentStatus"])
             numbers = [f'{tracking["company"] or ""} {tracking["number"]}'.strip()
@@ -472,15 +591,19 @@ class Orchestrator:
             line_id, item = line
             body = COPY[locale][5].format(order=order["name"], item=item[:120])
         elif shop.eligible_cod(order):
+            record_guardrail("cod_eligibility", True, order["name"])
             body = COPY[locale][4].format(order=order["name"])
         else:
+            record_guardrail("cod_eligibility", False, "cod_ineligible")
             await self.handoff(wa, store, message, locale, "cod_ineligible")
             return
         token = await self.put_action(store, PendingAction(
             sender=sender, kind=intent.kind, order_id=order["id"], locale=locale, line_id=line_id,
         ))
+        record_guardrail("action_consent", True, f"pending:{intent.kind}")
         response_ready("buttons")
         await wa.buttons(sender, body, [(token, COPY[locale][3]), ("support", COPY[locale][1])])
+        _record_turn(locale=locale, intent_kind=intent.kind, outcome="prompted")
 
     async def bulk(self, phone_id: str, store: Store, job: BulkCODJob) -> None:
         shop = Shopify(self.http, store)

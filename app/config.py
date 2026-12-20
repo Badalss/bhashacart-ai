@@ -1,10 +1,19 @@
 from functools import lru_cache
+from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import unquote
 from uuid import UUID
 
 from arq.connections import RedisSettings
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints, TypeAdapter, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    StringConstraints,
+    TypeAdapter,
+    ValidationError,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 Locale = Literal["hi-IN", "ta-IN", "bn-IN", "en-IN"]
@@ -29,7 +38,10 @@ class Store(BaseModel):
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=str(Path(__file__).resolve().parent.parent / ".env"),
+        extra="ignore",
+    )
     whatsapp_app_secret: SecretStr = SecretStr("")
     whatsapp_verify_token: SecretStr = SecretStr("")
     whatsapp_graph_version: str = Field(default="v24.0", pattern=r"^v[0-9]+\.0$")
@@ -53,6 +65,10 @@ class Settings(BaseSettings):
     supabase_postgres_dsn: SecretStr = SecretStr("")
     valkey_url: SecretStr = SecretStr("redis://localhost:6379/0")
     otel_exporter_otlp_endpoint: str = ""
+    demo_mode: bool = False
+    admin_api_token: SecretStr = SecretStr("")
+    live_worker_max_jobs: int = Field(default=32, ge=1, le=256)
+    bulk_worker_max_jobs: int = Field(default=2, ge=1, le=64)
 
     def redis_settings(self) -> RedisSettings:
         redis = RedisSettings.from_dsn(self.valkey_url.get_secret_value())

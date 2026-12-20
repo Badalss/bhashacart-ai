@@ -62,13 +62,23 @@ class Shopify:
         raise AssertionError("unreachable")
 
     @staticmethod
+    def _canonical_phone(value: str | None) -> str:
+        canonical = re.sub(r"[^0-9]", "", value or "")
+        if len(canonical) == 11 and canonical.startswith("0"):
+            canonical = "91" + canonical[1:]
+        elif len(canonical) == 10:
+            canonical = "91" + canonical
+        return canonical
+
+    @staticmethod
     def owns(order: dict[str, Any], sender: str) -> bool:
+        canonical_sender = Shopify._canonical_phone(sender)
+        if not canonical_sender:
+            return False
         phones = (order.get("phone"), (order.get("shippingAddress") or {}).get("phone"))
         for phone in phones:
-            canonical = re.sub(r"[^0-9]", "", phone or "")
-            if len(canonical) == 10:
-                canonical = "91" + canonical
-            if canonical and canonical == sender:
+            canonical = Shopify._canonical_phone(phone)
+            if canonical and canonical == canonical_sender:
                 return True
         return False
 
